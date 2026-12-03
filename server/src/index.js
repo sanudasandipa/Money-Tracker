@@ -9,19 +9,47 @@ const mongoSanitize = require('express-mongo-sanitize');
 const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose');
 
-const { PORT = 5000, MONGO_URI, JWT_SECRET, CLIENT_ORIGIN = 'http://localhost:5173', NODE_ENV } = process.env;
+const { PORT = 5000, MONGO_URI, JWT_SECRET, CLIENT_ORIGIN, NODE_ENV, VERCEL } = process.env;
 
-if (!MONGO_URI || !JWT_SECRET || JWT_SECRET.length < 32) {
-  console.error('Missing MONGO_URI or JWT_SECRET (min 32 chars). Check server/.env');
-  process.exit(1);
+const hasValidConfig = () => Boolean(MONGO_URI && JWT_SECRET && JWT_SECRET.length >= 32);
+
+let cached = global.__mongooseCache;
+if (!cached) {
+  cached = global.__mongooseCache = { conn: null, promise: null };
+}
+
+async function connectDB() {
+  if (!MONGO_URI) {
+    throw new Error('Missing MONGO_URI environment variable');
+  }
+  if (cached.conn && mongoose.connection.readyState === 1) {
+    return cached.conn;
+  }
+  if (!cached.promise) {
+    cached.promise = mongoose
+      .connect(MONGO_URI, { bufferCommands: false })
+      .then((m) => m)
+      .catch((err) => {
+        cached.promise = null;
+        throw err;
+      });
+  }
+  cached.conn = await cached.promise;
+  return cached.conn;
 }
 
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
+const corsOrigin = CLIENT_ORIGIN
+  ? CLIENT_ORIGIN.split(',').map((o) => o.trim())
+  : VERCEL
+    ? true
+    : 'http://localhost:5173';
+
 app.use(helmet());
-app.use(cors({ origin: CLIENT_ORIGIN, credentials: true }));
+app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: '10kb' }));
 app.use(cookieParser());
 app.use(mongoSanitize());
@@ -43,6 +71,20 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
+
+app.use('/api', async (_req, res, next) => {
+  if (!hasValidConfig()) {
+    console.error('Missing MONGO_URI or JWT_SECRET (min 32 chars).');
+    return res.status(500).json({ message: 'Server configuration error' });
+  }
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/expenses', require('./routes/expenses'));
 app.use('/api/reviews', require('./routes/reviews'));
@@ -62,10 +104,17 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ message: 'Server error' });
 });
 
-mongoose
-  .connect(MONGO_URI)
-  .then(() => app.listen(PORT, () => console.log(`API running on :${PORT} (${NODE_ENV || 'dev'})`)))
-  .catch((e) => {
-    console.error('MongoDB connection failed', e.message);
+if (require.main === module) {
+  if (!hasValidConfig()) {
+    console.error('Missing MONGO_URI or JWT_SECRET (min 32 chars). Check server/.env');
     process.exit(1);
-  });
+  }
+  connectDB()
+    .then(() => app.listen(PORT, () => console.log(`API running on :${PORT} (${NODE_ENV || 'dev'})`)))
+    .catch((e) => {
+      console.error('MongoDB connection failed', e.message);
+      process.exit(1);
+    });
+}
+
+module.exports = app;
